@@ -11,6 +11,7 @@ import com.turnkey.naicombacklog.dto.regulatorPayload.PolicyTransactionDto;
 import com.turnkey.naicombacklog.dto.regulatorPayload.PolicyTransactionResponseDto;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.core.env.Environment;
 import org.springframework.stereotype.Service;
 
 import java.math.BigDecimal;
@@ -39,6 +40,7 @@ import java.util.stream.Collectors;
 public class GenerateRegulatorPayloadService {
 
     private final PolicyTransactionDao policyTransactionDao;
+    private final Environment environment;
 
     public PolicyTransactionResponseDto generateNaicomPayload(PolicyTransactionDto transaction) {
         return generateNaicomPayload(transaction, null);
@@ -74,6 +76,8 @@ public class GenerateRegulatorPayloadService {
         customer.setEmailAddress(transaction.getCLIENT_EMAIL());
         customer.setFirstName(transaction.getFIRST_NAME());
         customer.setLastName(transaction.getCLIENT_LAST_NAME());
+        // Carried for every product line so an invalid first/last name can fall back to it.
+        customer.setName(transaction.getCLIENT_NAME());
         customer.setLicense(transaction.getCLIENT_ID_NUMBER());
         customer.setOrganizationId("n/a");
         customer.setOrganizationName("n/a");
@@ -87,7 +91,7 @@ public class GenerateRegulatorPayloadService {
         NiidData data = new NiidData();
         data.setNaicomProduct(prg);
         data.setPolicyBatchNo(transaction.getPOL_BATCH_NO());
-        data.setNaicomProductCode(transaction.getPRO_REGULATOR_SCH_CODE());
+        data.setNaicomProductCode(naicomProductCode(transaction, preFetchedRisks, prg));
         data.setCommissionFee(transaction.getPOL_COMM_ENDOS_DIFF_AMT());
         data.setConditions("n/a");
         data.setCoverStartDate(transaction.getPOL_POLICY_COVER_FROM());
@@ -219,7 +223,9 @@ public class GenerateRegulatorPayloadService {
 
                 NaicomInsuredInfo burglaryInfo = new NaicomInsuredInfo();
                 burglaryInfo.setBurglaryAntiTheft("n/a");
-                burglaryInfo.setBurglaryCoverageDetail(transaction.getBURGLARY_COVERAGE());
+                // get_policy_transaction_prc has no burglary coverage column, so this was always
+                // null and every FIRE policy failed "Burglary coverage Details cannot be null".
+                burglaryInfo.setBurglaryCoverageDetail(transaction.getBURGLARY_COVERAGE() == null ? "n/a" : transaction.getBURGLARY_COVERAGE());
                 burglaryInfo.setBurglaryHistory("n/a");
 
                 NaicomInsuredInfo fireInfo = new NaicomInsuredInfo();
@@ -586,6 +592,33 @@ public class GenerateRegulatorPayloadService {
         Gson gson = new Gson();
         response.setRegulatorPayload(gson.toJson(data));
         return response;
+    }
+
+    /**
+     * The NAICOM product code (PRO_REGULATOR_SCH_CODE) for the policy. The first risk row can lack
+     * it where a later one has it, so every risk is checked before giving up; failing that, the
+     * product line's {@code naicom.default-product-codes.<LINE>} setting is used, if configured.
+     * Null means the product/scheme has no NAICOM code mapped, and posting reports exactly that.
+     */
+    private BigDecimal naicomProductCode(PolicyTransactionDto transaction, List<PolicyTransactionDto> risks, String prg) {
+        if (transaction.getPRO_REGULATOR_SCH_CODE() != null) {
+            return transaction.getPRO_REGULATOR_SCH_CODE();
+        }
+        if (risks != null) {
+            for (PolicyTransactionDto risk : risks) {
+                if (risk.getPRO_REGULATOR_SCH_CODE() != null) {
+                    return risk.getPRO_REGULATOR_SCH_CODE();
+                }
+            }
+        }
+        String configured = prg == null ? null : environment.getProperty("naicom.default-product-codes." + prg.trim());
+        if (configured != null && !configured.isBlank()) {
+            log.info("Batch {} has no NAICOM product code mapped - using the configured {} default {}",
+                    transaction.getPOL_BATCH_NO(), prg.trim(), configured);
+            return new BigDecimal(configured.trim());
+        }
+        log.warn("Batch {} ({}) has no NAICOM product code (PRO_REGULATOR_SCH_CODE) mapped", transaction.getPOL_BATCH_NO(), prg);
+        return null;
     }
 
     /** The batch's risks, reusing what the caller already loaded rather than re-opening the cursor. */

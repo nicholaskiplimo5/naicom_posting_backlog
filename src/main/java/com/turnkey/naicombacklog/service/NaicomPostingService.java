@@ -66,7 +66,7 @@ public class NaicomPostingService {
     private static final String CONSTANT_NAICOM_POLICY_COINSURANCE_URL = "NAICOM_POLICY_COINSURANCE_URL";
 
     private static final String DEFAULT_STRING = "n/a";
-    private static final String DEFAULT_YEAR_OF_MANUFACTURE = "2015";
+    private static final String DEFAULT_YEAR_OF_MANUFACTURE = NaicomPayloadDefaults.DEFAULT_YEAR_OF_MANUFACTURE;
     /** 1970-01-01. Handed out as a fresh instance per use: java.util.Date is mutable, and a
      *  shared one would now be reachable from several concurrently-posted policies at once. */
     private static final long DEFAULT_DATE_MILLIS = new Date(70, 0, 1).getTime();
@@ -77,6 +77,7 @@ public class NaicomPostingService {
     private final PolicyTransactionDao policyTransactionDao;
     private final GinPolicyTransactionRepository policyTransactionRepository;
     private final ObjectMapper objectMapper;
+    private final NaicomPayloadDefaults payloadDefaults;
 
     /**
      * Fetches and deserializes the currently-staged NAICOM payload for a batch, or null if
@@ -139,6 +140,7 @@ public class NaicomPostingService {
     }
 
     public NaicomPolicyResponseDto postSingleTransaction(NaicomPolicyDto request) {
+        payloadDefaults.apply(request);
         if (request.getPremium_note() == null || request.getPremium_note().isEmpty()) {
             request.setPremium_note("n/a");
         }
@@ -218,7 +220,7 @@ public class NaicomPostingService {
                 .SID(clientID.getParamValue())
                 .Token(clientPassword.getParamValue())
                 .Type("Auto")
-                .DataGroup(groupDtoList)
+                .DataGroup(withoutNulls(groupDtoList))
                 .build();
 
         String jsonStr = writeJson(requestPayload);
@@ -304,19 +306,20 @@ public class NaicomPostingService {
     }
 
     public NaicomPolicyResponseDto endorsePolicy(NaicomPolicyDto naicomPolicyEndorsement) {
+        payloadDefaults.apply(naicomPolicyEndorsement);
         if (naicomPolicyEndorsement.getNaicom_product() == NaicomProduct.AUTO) {
             return endorseAutoPolicy(naicomPolicyEndorsement);
         }
         return switch (naicomPolicyEndorsement.getNaicom_product()) {
-            case BOND -> endorseProductPolicy(naicomPolicyEndorsement, validateBondPolicyFields(naicomPolicyEndorsement), this::getBondGroupDtos);
-            case FIRE -> endorseProductPolicy(naicomPolicyEndorsement, validateFirePolicyFields(naicomPolicyEndorsement), this::getFireGroupDtos);
-            case MARINE -> endorseProductPolicy(naicomPolicyEndorsement, validateMarineDetails(naicomPolicyEndorsement), this::getMarineGroupDtos);
-            case CASUALTY -> endorseProductPolicy(naicomPolicyEndorsement, validateCasualtyPolicyDetails(naicomPolicyEndorsement), this::getCasualtyGroupDtos);
-            case ENGINEERING, ENGINEER -> endorseProductPolicy(naicomPolicyEndorsement, validateEngineerPolicy(naicomPolicyEndorsement), this::getEngineerGroupDtos);
-            case OIL -> endorseProductPolicy(naicomPolicyEndorsement, validateOilPolicy(naicomPolicyEndorsement), this::getOilGroupDtos);
-            case MISCELLANEOUS -> endorseProductPolicy(naicomPolicyEndorsement, validateMiscellaneousPolicy(naicomPolicyEndorsement), this::getMiscellaneousGroupDtos);
-            case ACCIDENT -> endorseProductPolicy(naicomPolicyEndorsement, new ArrayList<>(), this::getCasualtyGroupDtos);
-            case AVIATION -> endorseProductPolicy(naicomPolicyEndorsement, new ArrayList<>(), this::getMarineGroupDtos);
+            case BOND -> endorseProductPolicy(naicomPolicyEndorsement, "Bond", validateBondPolicyFields(naicomPolicyEndorsement), this::getBondGroupDtos);
+            case FIRE -> endorseProductPolicy(naicomPolicyEndorsement, "Fire", validateFirePolicyFields(naicomPolicyEndorsement), this::getFireGroupDtos);
+            case MARINE -> endorseProductPolicy(naicomPolicyEndorsement, "Marine", validateMarineDetails(naicomPolicyEndorsement), this::getMarineGroupDtos);
+            case CASUALTY -> endorseProductPolicy(naicomPolicyEndorsement, "Casualty", validateCasualtyPolicyDetails(naicomPolicyEndorsement), this::getCasualtyGroupDtos);
+            case ENGINEERING, ENGINEER -> endorseProductPolicy(naicomPolicyEndorsement, "Engineer", validateEngineerPolicy(naicomPolicyEndorsement), this::getEngineerGroupDtos);
+            case OIL -> endorseProductPolicy(naicomPolicyEndorsement, "Oil", validateOilPolicy(naicomPolicyEndorsement), this::getOilGroupDtos);
+            case MISCELLANEOUS -> endorseProductPolicy(naicomPolicyEndorsement, "Misc", validateMiscellaneousPolicy(naicomPolicyEndorsement), this::getMiscellaneousGroupDtos);
+            case ACCIDENT -> endorseProductPolicy(naicomPolicyEndorsement, "Casualty", new ArrayList<>(), this::getCasualtyGroupDtos);
+            case AVIATION -> endorseProductPolicy(naicomPolicyEndorsement, "Marine", new ArrayList<>(), this::getMarineGroupDtos);
             default -> NaicomPolicyResponseDto.builder()
                     .message("Endorsement for NAICOM product '" + naicomPolicyEndorsement.getNaicom_product() + "' is not implemented in this standalone app yet.")
                     .status(HttpStatus.NOT_IMPLEMENTED)
@@ -384,7 +387,7 @@ public class NaicomPostingService {
                 .SID(clientID.getParamValue())
                 .Token(clientPassword.getParamValue())
                 .Type(type)
-                .DataGroup(groupBuilder.apply(request))
+                .DataGroup(withoutNulls(groupBuilder.apply(request)))
                 .build();
 
         String jsonStr = writeJson(requestPayload);
@@ -434,8 +437,10 @@ public class NaicomPostingService {
 
     /**
      * Shared endorsement shell for every non-AUTO product line, mirroring {@link #endorseAutoPolicy}.
+     * {@code type} has to go on an endorsement just as on a post: without it NAICOM validated a
+     * MARINE endorsement as a casualty one ("1700: Policy casualty personal name is missing").
      */
-    private NaicomPolicyResponseDto endorseProductPolicy(NaicomPolicyDto request,
+    private NaicomPolicyResponseDto endorseProductPolicy(NaicomPolicyDto request, String type,
                                                           ArrayList<ErrorDto> foundErrors,
                                                           java.util.function.Function<NaicomPolicyDto, List<GroupDto>> groupBuilder) {
         NaicomPolicyResponseDto response = NaicomPolicyResponseDto.builder()
@@ -481,7 +486,8 @@ public class NaicomPostingService {
                 .SID(clientID.getParamValue())
                 .Token(clientPassword.getParamValue())
                 .PolicyUniqueID(request.getPolicy_unique_id())
-                .DataGroup(groupBuilder.apply(request))
+                .Type(type)
+                .DataGroup(withoutNulls(groupBuilder.apply(request)))
                 .build();
 
         String jsonStr = writeJson(requestPayload);
@@ -565,7 +571,7 @@ public class NaicomPostingService {
                 .Token(clientPassword.getParamValue())
                 .PolicyUniqueID(motorEndorsementRequest.getPolicy_unique_id())
                 .Type("Auto")
-                .DataGroup(groupDtoList)
+                .DataGroup(withoutNulls(groupDtoList))
                 .build();
 
         String jsonStr = writeJson(requestPayload);
@@ -703,6 +709,11 @@ public class NaicomPostingService {
                 .success(false)
                 .inputs(naicomPolicyDto)
                 .build();
+
+        if (isBlank(naicomPolicyDto.getPolicy_unique_id())) {
+            response.setErrors(singleError("Policy Unique Id cannot be null.", "TEX-400"));
+            return response;
+        }
 
         Parameter policyPostingParameter = parameterService.findByName(CONSTANT_NAICOM_POLICY_TERMINATION_URL);
         if (policyPostingParameter == null) {
@@ -1945,6 +1956,24 @@ public class NaicomPostingService {
     // -------------------------------------------------------------------------------
     // Helpers
     // -------------------------------------------------------------------------------
+
+    /**
+     * Drops attributes that were never filled in (no Name) and sends "n/a" for a missing value.
+     * NAICOM does not tolerate a null in either place: it fails the whole request with "1000: Can
+     * not parse the sending data. JSON ERROR: Object reference not set to an instance of an
+     * object." rather than naming the field.
+     */
+    private static List<GroupDto> withoutNulls(List<GroupDto> groups) {
+        for (GroupDto group : groups) {
+            List<AttributeDto> attributes = group.getAttArray() == null ? new ArrayList<>() : group.getAttArray();
+            group.setAttArray(attributes.stream()
+                    .filter(attribute -> !isBlank(attribute.getName()))
+                    .map(attribute -> attribute.getValue() != null ? attribute
+                            : AttributeDto.builder().Name(attribute.getName()).Value(DEFAULT_STRING).build())
+                    .collect(Collectors.toList()));
+        }
+        return groups;
+    }
 
     private static Date defaultDate() {
         return new Date(DEFAULT_DATE_MILLIS);

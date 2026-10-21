@@ -28,7 +28,8 @@ public class StagingService {
      * policy row, builds the NAICOM regulator payload and inserts a fresh row holding it
      * (GTP_PAYLOAD).
      *
-     * @return the generated payload JSON that was stored, or null if staging failed.
+     * @return the generated payload JSON that was stored.
+     * @throws IllegalStateException naming the reason, when the batch cannot be staged.
      */
     public String stageForNaicom(BigDecimal policyBatchNumber) {
         // Delete, then stage - the same order tps-apis' /restage uses. A row left from an earlier
@@ -47,10 +48,12 @@ public class StagingService {
         int cleared = policyTransactionDao.deleteStagedPolicy(policyBatchNumber, "NAICOM");
         log.debug("Cleared {} staged NAICOM row(s) for batch {} before staging", cleared, policyBatchNumber);
 
+        // Every way staging can fail throws with its reason. It used to return null, which the
+        // failure log could only record as "Staging produced no payload for batch ...".
         List<PolicyTransactionDto> transactions = policyTransactionDao.getPolicyDetails(policyBatchNumber);
         if (transactions.isEmpty()) {
-            log.warn("No policy details found for batch {} - nothing to stage", policyBatchNumber);
-            return null;
+            throw new IllegalStateException("gin_interfaces_cursor.get_policy_transaction_prc returned no rows for batch "
+                    + policyBatchNumber + " - nothing to stage (check the policy's risks, client and product set-up)");
         }
 
         PolicyTransactionDto risk = transactions.get(0);
@@ -66,17 +69,11 @@ public class StagingService {
         String payload = generated.getRegulatorPayload();
         log.debug("Staging: policyBatchNumber={}, payload={}", policyBatchNumber, payload);
         if (payload == null) {
-            log.error("Failed to build NAICOM payload for batch {}", policyBatchNumber);
-            return null;
+            throw new IllegalStateException("Failed to build NAICOM payload for batch " + policyBatchNumber);
         }
 
-        boolean saved = policyTransactionDao.saveDetails(policyBatchNumber, payload, "P", "NAICOM", null, true);
-        if (!saved) {
-            log.error("Failed to persist staged NAICOM payload for batch {}", policyBatchNumber);
-            return null;
-        }else{
-            log.debug("Staged NAICOM payload for batch {} Success", policyBatchNumber);
-        }
+        policyTransactionDao.saveDetails(policyBatchNumber, payload, "P", "NAICOM", null, true);
+        log.debug("Staged NAICOM payload for batch {} Success", policyBatchNumber);
         return payload;
     }
 }

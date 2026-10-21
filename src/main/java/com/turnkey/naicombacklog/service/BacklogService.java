@@ -107,12 +107,12 @@ public class BacklogService {
 
     /**
      * How many times one policy is taken through stage -> post before it is given up on - a hard
-     * ceiling on a plain counted loop, so a policy that keeps failing is dropped rather than
-     * retried forever. The default of 3 is the first go plus two retries - batch 2021239737 needed
-     * exactly that on 2026-09-21, failing on a NAICOM read timeout and then on a NAICOM-side error
-     * before posting on the third. 1 turns retrying off entirely.
+     * ceiling on a plain counted loop. Defaults to 1: each transaction is posted once per run. A
+     * NAICOM-side error such as 1000 can still have recorded the policy at NAICOM's end, so posting
+     * it again risks a duplicate there; a policy that fails simply stays in the backlog selection
+     * and the next run picks it up.
      */
-    @Value("${naicom.backlog.retry.max-attempts:3}")
+    @Value("${naicom.backlog.retry.max-attempts:1}")
     private int retryMaxAttempts;
 
     /** Pause between attempts, so a momentary NAICOM wobble has a chance to pass. */
@@ -323,6 +323,9 @@ public class BacklogService {
 
         if (result.isSuccess()) {
             NaicomPolicyResponseDto response = result.getPostingResponse();
+            // Rows left by earlier failed runs would otherwise keep a posted policy in
+            // TEX_BACKLOG_FAILURE_LOG, which is meant to list only what is still outstanding.
+            failureLogService.clearFailures(policyBatchNumber);
             RunProgress.Tick tick = progress.tick(true);
             log.info("{}. SUCCESS for Transaction with batch={}, type={}, action={}, status={}, uniqueId={}, elapsedMs={}{} {}",
                     tick.seq(), policyBatchNumber, transactionType, attempt.action(),
@@ -373,14 +376,16 @@ public class BacklogService {
     private String actionFor(String transactionType, NaicomPolicyDto policy) {
         return switch (transactionType == null ? "" : transactionType) {
             case "NB", "SP", "DC" -> "POST";
-            case "EN", "EX" -> {
-                if (policy.getPolicy_unique_id() == null) {
-                    yield "POST";
-                }
-                yield policy.getTotal_premium() != null && policy.getTotal_premium().compareTo(BigDecimal.ZERO) > 0
-                        ? "ENDORSE" : "TERMINATE";
-            }
-            case "RN" -> policy.getPolicy_unique_id() == null ? "POST" : "RENEW";
+            // Always an endorsement. Falling back to POST when no policy_unique_id was found sent
+            // the endorsement as new business carrying only the endorsement's premium difference,
+            // which NAICOM rejects ("1131: Policy auto total premium is invalid"). Without a unique
+            // id the endorsement now fails with "Policy Unique Id cannot be null" and stays in the
+            // backlog until the policy it endorses has been posted.
+            case "EN", "EX" -> policy.getTotal_premium() != null && policy.getTotal_premium().compareTo(BigDecimal.ZERO) > 0
+                    ? "ENDORSE" : "TERMINATE";
+            // Renewals are posted as new business: NAICOM's renewal call rejected them with
+            // "6007: Invalid policy new expiration date" and "6008: Invalid policy new premium".
+            case "RN" -> "POST";
             case "CN" -> "TERMINATE";
             case "CO" -> "DELETE";
             default -> "POST";
@@ -388,9 +393,8 @@ public class BacklogService {
     }
 
     /**
-     * Same dispatch rules as {@code NaicomPolicyPostingController}: NB/SP/DC always post; EN/EX
-     * post (new), endorse (premium increase) or terminate (premium decrease) depending on whether
-     * a policy_unique_id already exists; RN posts (new) or renews; CN terminates; CO deletes.
+     * NB/SP/DC and RN post (new business); EN/EX endorse (premium increase) or terminate (premium
+     * decrease); CN terminates; CO deletes.
      */
     private NaicomPolicyResponseDto post(BigDecimal policyBatchNumber, NaicomPolicyDto policy, String action) {
         BigInteger batchNumber = policyBatchNumber.toBigInteger();
@@ -399,11 +403,21 @@ public class BacklogService {
         // action named in the log line is always the one that actually ran.
         NaicomPolicyResponseDto response = switch (action) {
             case "ENDORSE" -> naicomPostingService.endorsePolicy(policy);
-            case "RENEW" -> naicomPostingService.postSingleTransaction(policy);// naicomPostingService.renewNaicomPolicy(policy);
             case "TERMINATE" -> naicomPostingService.terminateNaicomPolicy(policy);
             case "DELETE" -> naicomPostingService.deleteNaicomPolicy(policy.getPolicy_unique_id(), policy);
             default -> naicomPostingService.postSingleTransaction(policy);
         };
+
+        if ("ENDORSE".equals(action) && hasErrorCode(response, POLICY_NOT_FOUND_ERROR_CODE)) {
+            // "5000: Cannot find the policy with the given unique policy id" - the unique id we
+            // hold is unknown to NAICOM, so there is nothing to endorse. Post the transaction
+            // afresh without its transaction type, the only case where that is done.
+            log.warn("Batch {}: NAICOM does not know policy unique id {} - posting it as a new policy instead of endorsing",
+                    batchNumber, policy.getPolicy_unique_id());
+            policy.setTrans_type(null);
+            policy.setPolicy_unique_id(null);
+            response = naicomPostingService.postSingleTransaction(policy);
+        }
 
         if (response.getPolicyUniqueID() != null && !response.getPolicyUniqueID().isEmpty()) {
             try {
@@ -414,6 +428,14 @@ public class BacklogService {
             }
         }
         return response;
+    }
+
+    /** NAICOM's "5000: Cannot find the policy with the given unique policy id." */
+    private static final String POLICY_NOT_FOUND_ERROR_CODE = "5000";
+
+    private static boolean hasErrorCode(NaicomPolicyResponseDto response, String code) {
+        return response.getErrors() != null
+                && response.getErrors().stream().anyMatch(error -> code.equals(error.getErrorCode()));
     }
 
     private List<BacklogResult> processSequentially(List<BigDecimal> batchNumbers, String transactionType,

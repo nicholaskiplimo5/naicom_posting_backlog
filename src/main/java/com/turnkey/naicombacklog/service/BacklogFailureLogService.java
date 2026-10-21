@@ -69,6 +69,22 @@ public class BacklogFailureLogService {
         }
     }
 
+    /**
+     * Removes the failures recorded for a batch once it has posted. Earlier failed runs each left
+     * a row behind, so a policy that went on to post later still showed up here - e.g. 2022242965
+     * failed with "A JSONObject text must begin with '{'" at 10:38 on 2026-09-21 and posted at 10:39.
+     */
+    public void clearFailures(BigDecimal policyBatchNumber) {
+        try {
+            int cleared = repository.deleteByPolicyBatchNumber(policyBatchNumber);
+            if (cleared > 0) {
+                log.debug("Cleared {} earlier failure row(s) for posted batch {}", cleared, policyBatchNumber);
+            }
+        } catch (Exception e) {
+            log.warn("Could not clear earlier failure rows for posted batch {}: {}", policyBatchNumber, e.getMessage());
+        }
+    }
+
     private String truncate(String value) {
         if (value == null) {
             return null;
