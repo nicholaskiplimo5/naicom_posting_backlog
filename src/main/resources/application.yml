@@ -51,7 +51,7 @@ naicom:
       # stays in the backlog selection and the next run picks it up. Raising it re-stages and
       # re-posts a failed policy within the same run - but a NAICOM-side error (e.g. 1000) can
       # still have recorded the policy, so a retry risks posting it twice.
-      max-attempts: ${BACKLOG_RETRY_ATTEMPTS:1}
+      max-attempts: ${BACKLOG_RETRY_ATTEMPTS:2}
       delay-ms: ${BACKLOG_RETRY_DELAY_MS:2000}
   # Fallback NAICOM product code (TypeID) per product line, used only when a policy's product /
   # scheme has no PRO_REGULATOR_SCH_CODE mapped. Fixing the mapping in the product set-up is the

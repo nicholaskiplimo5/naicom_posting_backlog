@@ -112,7 +112,7 @@ public class BacklogService {
      * it again risks a duplicate there; a policy that fails simply stays in the backlog selection
      * and the next run picks it up.
      */
-    @Value("${naicom.backlog.retry.max-attempts:1}")
+    @Value("${naicom.backlog.retry.max-attempts:2}")
     private int retryMaxAttempts;
 
     /** Pause between attempts, so a momentary NAICOM wobble has a chance to pass. */
@@ -216,7 +216,7 @@ public class BacklogService {
                     || !isRetryable(attempt)) {
                 break;
             }
-            log.warn("RETRY for Transaction with batch={}, type={}: attempt {}/{} failed at stage={}, reason={} - staging and posting it afresh",
+            log.debug("RETRY for Transaction with batch={}, type={}: attempt {}/{} failed at stage={}, reason={} - staging and posting it afresh",
                     policyBatchNumber, transactionType, i, maxAttempts,
                     attempt.result().getFailedStage(), describeReason(attempt.result()));
             if (!pauseBeforeRetry()) {
@@ -236,20 +236,15 @@ public class BacklogService {
     }
 
     /**
-     * Error codes this app raises itself, all of which mean a second attempt cannot change the
-     * answer:
+     * The only error code that is not retried:
      *   TEX-502 - NAICOM never gave a usable answer (read timeout, 502/504 from the gateway).
      *             A timed-out request may already have been applied at the NAICOM end, so posting
      *             it again risks recording the same transaction twice; the policy stays in the
      *             backlog selection and a later run picks it up once NAICOM is responsive.
-     *   TEX-400 - the policy is missing details NAICOM requires (no burglary coverage, no cover
-     *             type, ...). Re-staging rebuilds the same payload from the same row, so it fails
-     *             identically - the data has to be fixed first.
-     *   TEX-404 - a NAICOM integration parameter is not set. Configuration, not a blip.
-     * NAICOM's own codes are numeric (1000 "Can not parse the sending data", 1007 "Unexpected
-     * error. Cannot record policy") and those do clear on a second attempt, so they are retried.
+     * Every other failure (TEX-400 missing details, TEX-404 unset parameter, NAICOM's numeric
+     * codes such as 1000 / 1007) is silently staged and posted afresh before it is reported.
      */
-    private static final Set<String> NON_RETRYABLE_ERROR_CODES = Set.of("TEX-502", "TEX-400", "TEX-404");
+    private static final Set<String> NON_RETRYABLE_ERROR_CODES = Set.of("TEX-502");
 
     /** Statuses that mean the request never came back, whatever the body said. */
     private static final Set<HttpStatus> NO_ANSWER_STATUSES =
